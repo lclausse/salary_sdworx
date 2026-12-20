@@ -1,7 +1,14 @@
+# Personal data: never commit payslips or per diems
+payslips*/
 sdworks*/
-Archive/
-scrap.py
+acerta*/
+ASL/
+archive/
+*.pdf
 perdiems.xlsx
-code.bat
 Duty.xlsx
+
+# Local
+code.bat
 Salary.code-workspace
+__pycache__/

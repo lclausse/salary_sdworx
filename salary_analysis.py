@@ -1,285 +1,304 @@
-from dash import Dash, html, dash_table, dcc, callback, Output, Input
-from flask import Flask
-import dash_bootstrap_components as dbc
-from threading import Timer
-import time
+"""Salary tracker: reads payslip PDFs (any supported provider), merges them by work month
+and shows the result in a local web page.
+
+    payslips/            PDFs, any sub-folder layout (see organize_payslips.py)
+    perdiems.xlsx        optional, same layout as perdiems_template.xlsx
+"""
+
+import socket
+import sys
 import threading
 import webbrowser
-import pymupdf
+from pathlib import Path
+
+import dash_bootstrap_components as dbc
 import pandas as pd
-import plotly.express as px
-import os
-import datetime
+import plotly.graph_objects as go
+from dash import ALL, Dash, Input, Output, callback, ctx, dcc, html, no_update
 
-# Initializing the app
-server = Flask(__name__)
-app = Dash(external_stylesheets=[dbc.themes.BOOTSTRAP], server=server)
+import loader
+from categories import CATEGORIES
+from parsers import PARSERS, provider_label
+
+PORT = 8050
+
+# colours: fixed per series so a bar keeps its colour when the selection changes
+CATEGORY_COLORS = {
+    "salary": "#4C78A8", "overtime": "#72B7B2", "on_call": "#9D755D", "bonus": "#EECA3B",
+    "holiday_pay": "#54A24B", "benefits_in_kind": "#B279A2", "in_kind_adjustment": "#D8BFDD",
+    "onss": "#E45756", "special_ss": "#FF9DA6", "withholding_tax": "#F58518",
+    "expenses": "#8CD17D", "meal_vouchers": "#BAB0AC", "net_recovery": "#86BCB6", "other": "#CFCFCF",
+}
+TOTAL_COLORS = {"net": "#1F3B5C", "net_total": "#0F6B5B", "gross": "#7A98C2", "taxable": "#A9BEDB",
+                "net_mission": "#C9A227", "perdiem": "#E0B84A", "spent": "#C0504D"}
+PALETTE = ["#4C78A8", "#F58518", "#E45756", "#72B7B2", "#54A24B", "#EECA3B",
+           "#B279A2", "#FF9DA6", "#9D755D", "#BAB0AC"]
+EMPLOYER_COLORS = ["#4C78A8", "#E8872B", "#54A24B", "#B279A2"]
+
+MODES = [
+    {"label": "Totals", "value": "totals"},
+    {"label": "Merged categories", "value": "categories"},
+    {"label": "Payslip lines", "value": "raw"},
+]
+VIEWS = [
+    {"label": "12 months", "value": 12},
+    {"label": "24 months", "value": 24},
+    {"label": "All", "value": 0},
+]
 
 
-def load_pdf(pdf_name):
-    
-    doc = pymupdf.open(pdf_name) 
-    text_divided = []
-    for page in doc:
-        content = page.get_text("dict")             # Stacked dictionary object
-        for block in content["blocks"]:             # Blocks are the top hierarchy
-            if block["type"] == 0 :                 # If text in block and no image
-                record_line = []
-                for line in block["lines"]:         # A text block consists of lines (single words)
-                    if line["dir"] == (1, 0):       # Keep only horizontal text
-                        for span in line["spans"]:  # span = text with identical properties
-                            record_line.append(span["text"])
-                text_divided.append(record_line)
-        break                                       # We only want page 1 for now
+def base_dir():
+    """Folder holding payslips/ and perdiems.xlsx."""
+    return Path(__file__).resolve().parent
 
 
-    # Get the periode of time
-    for i in text_divided:
-        if 'Période du' in i :
-            date_full = i[2].split('/')
-            #date_light = date_full[1] + ' ' + date_full[2]
-            date_light = datetime.datetime(int(date_full[2]), int(date_full[1]), 1)
-            break
-    
-    # Transform text to float
-    def num_str_to_float(number_string):
-        return float(number_string.replace('.', '').replace(',', '.'))
-    
-    # Keep only lines with amount at the end
-    lines_amount = []
-    for line in text_divided:
-        try :
-            line[-1] = num_str_to_float(line[-1])
-            lines_amount.append(line)
-        except:
-            continue
-    
-    # arrays to form the data frame
-    array_description = []
-    array_amount = []
-    for line_amount in lines_amount:
+def pick_folder(base):
+    """payslips/ or payslips_<name>/ (several people -> ask)."""
+    folders = sorted(p for p in base.iterdir() if p.is_dir() and p.name.lower().startswith("payslips"))
+    if not folders:
+        print("No 'payslips' folder found next to the program.")
+        print("Create it and put your payslip PDFs inside (any sub-folders).")
+        return None
+    if len(folders) == 1:
+        return folders[0]
+    print("Several payslip folders found. Please select one.")
+    for i, f in enumerate(folders):
+        print(f"  {i} - {f.name}")
+    try:
+        return folders[int(input())]
+    except (ValueError, IndexError):
+        print("Wrong value...")
+        return None
 
-        if 'montant brut' in line_amount :
-            array_description.append(['0', 'Total brut', 'Brut_total'])
-            array_amount.append(line_amount[-1]) 
-        elif 'imposable' in line_amount :
-            array_description.append(['1', 'Total imposable', 'Imposable_total'])
-            array_amount.append(line_amount[-1]) 
-        elif 'salaire net' in line_amount :
-            array_description.append(['2', 'Total net', 'Net_total'])
-            array_amount.append(line_amount[-1]) 
-        elif len(line_amount[0]) == 4 :
-            array_description.append([line_amount[0], line_amount[1], 'N.A.'])
-            array_amount.append(line_amount[-1])
 
-    # Create empty array of correct length
-    array_description_code = [0] * len(array_description)
-    for i in range(len(array_description)):
-        array_description_code[i] = array_description[i][0]
-    data_frame = pd.DataFrame(data={date_light:array_amount}, index=array_description_code)
-    data_frame.index.name = 'code'
-    return(array_description, data_frame)
+def free_port(start):
+    for port in range(start, start + 20):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    return start
 
-def load_excel(description, data):
 
-    try :
-        data_excel = pd.read_excel('perdiems.xlsx', usecols='A,H,M', dtype={'Date':str,'Perdiem total':float,'Spent':float})
-    except:
-        print("No perdiems Excel file found.")
-        return(description, data)
-    
-    # Modifiy excel date presentation to fit pandas dataframe
-    list_date = [datetime.datetime(int(date.split(' ')[0].split('-')[0]), int(date.split(' ')[0].split('-')[1]), 1) for date in data_excel['Date'].tolist()]
-    list_perdiem = data_excel['Perdiem total'].tolist()
-    list_spent = data_excel['Spent'].tolist()
-    list_spent = [i * -1 for i in list_spent]
+def load_data():
+    base = base_dir()
+    folder = pick_folder(base)
+    if folder is None:
+        return None
+    print(f"\nFolder: {folder.name}   (formats: {', '.join(p.label for p in PARSERS)})")
+    payslips = loader.read_payslips(folder)
+    if not payslips:
+        print("No readable payslip found.")
+        return None
+    table, labels = loader.build_table(payslips)
+    emps = loader.employers(payslips)
+    print(f"{len(payslips)} payslips, {table.shape[1]} months "
+          f"({table.columns[0]:%Y-%m} to {table.columns[-1]:%Y-%m})")
+    for e in emps:
+        print(f"  {e.name}: {e.first:%Y-%m} to {e.last:%Y-%m}")
+    print("\nLoading perdiems...")
+    table, labels = loader.add_perdiems(table, labels, base / "perdiems.xlsx")
+    return dict(table=table, labels=labels, employers=emps,
+                mapping=loader.line_mapping(payslips), count=len(payslips))
 
-    data_excel_clean = pd.DataFrame(data={list_date[0]:[list_perdiem[0], list_spent[0]]}, index=['3', '4'])
-    for i in range(1, len(list_date)) :
-        df2 = pd.DataFrame(data={list_date[i]:[list_perdiem[i], list_spent[i]]}, index=['3', '4'])
-        data_excel_clean = pd.concat([data_excel_clean, df2], axis=1)
-    data_excel_clean.index.name = 'code'
 
-    # Sum duplicates (multiple missions with the same date)
-    data_excel_clean = data_excel_clean.T.groupby(data_excel_clean.columns).sum().T
-    data = pd.concat([data, data_excel_clean]).fillna(0)
+def color_of(key, raw_keys):
+    if key.startswith("cat:"):
+        return CATEGORY_COLORS.get(key[4:], "#999999")
+    if key in TOTAL_COLORS:
+        return TOTAL_COLORS[key]
+    return PALETTE[raw_keys.index(key) % len(PALETTE)] if key in raw_keys else "#999999"
 
-    # Add final net salary with perdiems and missions expenses
-    data.loc['5',:] = data.loc[['3', '4']].sum(axis=0)
-    data.loc['6',:] = data.loc[['2', '3', '4']].sum(axis=0)
 
-    description.append(['3', 'Mission perdiem', 'Net'])
-    description.append(['4', 'Mission spent', 'Net'])
-    description.append(['5', 'Net mission', 'Net'])
-    description.append(['6', 'Net with mission', 'Net'])
+LEGAL_FORMS = {"SA", "NV", "BV", "SRL", "SPRL", "BVBA", "SCRL", "VZW", "ASBL", "SC"}
 
-    return(description, data)
 
-def process_folder(dir_name):
+def nice_name(name):
+    """'ION BEAM APPLICATIONS' -> 'Ion Beam Applications', 'SA AEROSPACELAB' -> 'SA Aerospacelab'."""
+    if not name.isupper():
+        return name
+    return " ".join(w if w in LEGAL_FORMS else w.capitalize() for w in name.split())
 
-    # Move working directory down
-    os.chdir(dir_name)
-    pdf_names = os.listdir()
 
-    data_full = []
-    description_full = []
-    for i in pdf_names :
-        try :
-            description, data = load_pdf(i)
-            description_full = description_full + description
-            data_full.append(data)
-            print(i)
-        except: 
-            print("Error loading file : " + i + " -> skipping file")
+def employer_cards(emps):
+    cards = []
+    for i, e in enumerate(emps):
+        start = f"{e.start:%d %b %Y}" if e.start else f"{e.first:%b %Y}"
+        months = (e.last.year - e.first.year) * 12 + e.last.month - e.first.month + 1
+        cards.append(html.Div(className="employer-card", style={"border-left-color": EMPLOYER_COLORS[i % 4]}, children=[
+            html.Div(nice_name(e.name), className="name"),
+            html.Div(f"{start}  →  {e.last:%b %Y}", className="dates"),
+            html.Div(f"{months} months · {provider_label(e.provider)} · {e.payslips} payslips", className="meta"),
+        ]))
+    return html.Div(cards, style={"display": "flex", "gap": "14px", "flex-wrap": "wrap", "margin-bottom": "16px"})
 
-    # Move working directory back up
-    os.chdir('..')
 
-    # Create description array
-    description_clean = []
-    for description in description_full:
-        if description not in description_clean:
-            description_clean.append(description)
+def mapping_table(rows):
+    body, last = [], None
+    for cat, provider, code, label in rows:
+        head = html.Td(cat if cat != last else "", style={"font-weight": 600, "white-space": "nowrap"})
+        last = cat
+        body.append(html.Tr([head, html.Td(provider), html.Td(code), html.Td(label)]))
+    return dbc.Table([html.Thead(html.Tr([html.Th("Merged name"), html.Th("Provider"),
+                                          html.Th("Code"), html.Th("Printed on the payslip")])),
+                      html.Tbody(body)], size="sm", hover=True, className="mb-0")
 
-    # Mix dataframes of the same month and rename duplicates
-    for i in range(len(data_full)) : 
-        for j in range(i+1, len(data_full)) :
-            if data_full[i].columns[-1] == data_full[j].columns[-1] and data_full[i].columns[-1] != '0':
-                data_full[i] = pd.concat([data_full[i], data_full[j]]).groupby('code').sum()
-                data_full[j] = data_full[j].rename(columns={data_full[j].columns[-1]: '0'})
 
-    # Creat final dataframe
-    data_clean = data_full[0]
-    for i in range(1, len(data_full)) :
-        if data_full[i].columns[-1] != '0':
-            data_clean = pd.merge(data_clean, data_full[i], on='code', how='outer')       
-    data_clean = data_clean.fillna(0)
+def build_app(data, mode="totals", view=0):
+    table, labels, emps = data["table"], data["labels"], data["employers"]
+    months = table.columns
+    last = len(months) - 1
+    raw_keys = sorted(k for k in table.index if ":" in k and not k.startswith("cat:"))
+    marks = {i: str(m.year) for i, m in enumerate(months) if m.month == 1}
+    totals_default = "net_total" if "net_total" in table.index else "net"
 
-    return(description_clean, data_clean)
+    app = Dash(external_stylesheets=[dbc.themes.FLATLY], title="Salary data",
+               assets_folder=str(base_dir() / "assets"))
+    app.layout = dbc.Container(fluid=True, style={"padding": "22px 28px"}, children=[
+        html.H2("Salary history", className="page-title"),
+        html.Div(f"{data['count']} payslips · {months[0]:%b %Y} – {months[-1]:%b %Y}", className="page-subtitle"),
+        employer_cards(emps),
+        dbc.Row([
+            dbc.Col(dbc.Card(dbc.CardBody([
+                html.H6("Show"),
+                dbc.RadioItems(id="mode", options=MODES, value=mode, inline=True,
+                               className="btn-group", inputClassName="btn-check",
+                               labelClassName="btn btn-outline-primary btn-sm",
+                               labelCheckedClassName="active"),
+                dcc.Dropdown(id="code-selection", multi=True, searchable=True, maxHeight=380,
+                             style={"margin-top": "10px"}),
+                html.H6("Months displayed"),
+                dbc.RadioItems(id="view", options=VIEWS, value=view, inline=True,
+                               className="btn-group", inputClassName="btn-check",
+                               labelClassName="btn btn-outline-secondary btn-sm",
+                               labelCheckedClassName="active"),
+                html.H6("Average over"),
+                dcc.RangeSlider(0, last, 1, value=[0, last], marks=marks, allowCross=False,
+                                id="slider-average"),
+                dbc.ButtonGroup([dbc.Button("All", id={"type": "avg-btn", "index": -1},
+                                            outline=True, color="secondary", size="sm")] +
+                                [dbc.Button(nice_name(e.name),
+                                            id={"type": "avg-btn", "index": i},
+                                            outline=True, color="secondary", size="sm")
+                                 for i, e in enumerate(emps)],
+                                style={"margin-top": "8px", "flex-wrap": "wrap"}),
+                html.Div(id="average-range", style={"margin-top": "12px", "color": "#6b7686", "font-size": ".85rem"}),
+                html.Div(id="average-table", style={"margin-top": "4px"}),
+            ]), className="panel"), width=12, lg=3),
+            dbc.Col(dbc.Card(dbc.CardBody(
+                dcc.Graph(id="chart", style={"height": "700px"}, config={"displaylogo": False})),
+                className="panel"), width=12, lg=9),
+        ], className="g-3"),
+        dbc.Accordion([dbc.AccordionItem(mapping_table(data["mapping"]),
+                                         title="How lines of the different payslip formats were merged")],
+                      start_collapsed=True, className="mt-3"),
+    ])
 
-def extract_data():
-    # Extracting salary data
-    print()
-    print("Searching for sdworks folder...")
+    @callback(Output("code-selection", "options"), Output("code-selection", "value"),
+              Input("mode", "value"))
+    def set_options(mode):
+        options = loader.ordered_options(table, labels, mode)
+        keys = [k for _, k in options]
+        if mode == "totals":
+            value = [totals_default]
+        elif mode == "categories":
+            value = [k for k in keys if k != "cat:net_recovery" and table.loc[k].abs().sum() > 0]
+        else:
+            value = keys[:1]
+        return [{"label": label, "value": key} for label, key in options], value
 
-    folders_sdworks = []
-    folders_names = os.listdir()
-    for i in folders_names:
-        if "sdworks" in i :
-            folders_sdworks.append(i)
+    @callback(Output("slider-average", "value"),
+              Input({"type": "avg-btn", "index": ALL}, "n_clicks"), prevent_initial_call=True)
+    def pick_employer(_):
+        index = ctx.triggered_id["index"] if ctx.triggered_id else -1
+        if index < 0:
+            return [0, last]
+        e = emps[index]
+        inside = [i for i, m in enumerate(months) if e.first <= m <= e.last]
+        return [inside[0], inside[-1]] if inside else no_update
 
-    if len(folders_sdworks) == 1:
-        print("Folder found : " + folders_sdworks[0])
-        folder_to_process = folders_sdworks[0]
-    else :
-        print("Multiple sdworks folders found. Please select one.")
-        for i in range(len(folders_sdworks)):
-            print(" " + str(i) + " - " + folders_sdworks[i])
-        print()
-        try :
-            i = int(input())
-            folder_to_process = folders_sdworks[i]
-        except : 
-            print("Wrong value...")
-            exit()
-        
+    @callback(Output("chart", "figure"), Output("average-range", "children"),
+              Output("average-table", "children"),
+              Input("code-selection", "value"), Input("slider-average", "value"), Input("view", "value"))
+    def update(selected, window, view_months):
+        selected = [k for k in (selected or []) if k in table.index]
+        x0, x1 = months[window[0]], months[window[1]]
+        n = window[1] - window[0] + 1
+        half = pd.Timedelta(days=15.5)
 
-    
-    print()
-    print('Extracting salary data...')
-    print()
-    description, data = process_folder(folder_to_process)
+        fig = go.Figure()
+        for key in selected:
+            fig.add_bar(x=months, y=table.loc[key], name=labels.get(key, key),
+                        marker_color=color_of(key, raw_keys),
+                        hovertemplate="%{y:,.2f} €")
 
-    # Extracting perdiems and mission spent data
-    print()
-    print("Loading perdiem data...")
-    print()
-    description, data = load_excel(description, data)
+        # visible range
+        view_start = months[max(0, last - view_months + 1)] if view_months else months[0]
+        # employer periods (month granularity), label above the chart
+        for i, e in enumerate(emps):
+            color = EMPLOYER_COLORS[i % 4]
+            fig.add_shape(type="rect", xref="x", yref="paper", x0=e.first - half, x1=e.last + half,
+                          y0=0, y1=1, fillcolor=color, opacity=0.10, line_width=0, layer="below")
+            fig.add_shape(type="line", xref="x", yref="paper", x0=e.first - half, x1=e.last + half,
+                          y0=1.0, y1=1.0, line=dict(color=color, width=4))
+            label_x = max(e.first, view_start)
+            if label_x <= e.last:
+                fig.add_annotation(x=label_x - half, xref="x", y=1.0, yref="paper", yanchor="bottom",
+                                   xanchor="left", showarrow=False, font=dict(size=12, color=color),
+                                   text=f"<b>{nice_name(e.name)}</b>")
 
-    # Create legend from description array
-    codes = []
-    descr = []
-    for i in range(len(description)):
-        codes.append(description[i][0])
-        descr.append(description[i][1])
+        # year separators (between December and January)
+        for m in months:
+            if m.month == 1 and m != months[0]:
+                fig.add_vline(x=m - half, line_width=1, line_color="#c9d0db")
 
-    print()
-    print('---- Full data ----')
-    print(data)
+        # average window + mean lines (lines only if the chart is not too busy)
+        if window != [0, last]:      # shade the average window only when it is a part of the history
+            fig.add_vrect(x0=x0 - half, x1=x1 + half, fillcolor="grey", opacity=0.15, line_width=0, layer="below")
+        means = {k: table.loc[k].iloc[window[0]:window[1] + 1].mean() for k in selected}
+        if 0 < len(selected) <= 2:
+            for key, value in means.items():
+                fig.add_hline(y=value, line_dash="dot", line_color="#555", annotation_position="top right",
+                              annotation_text=f"avg {value:,.0f} €", annotation_font_size=11)
 
-    print()
-    print('---- Description ----')
-    for i in description:
-        print(i)
+        shown = [m for m in months if m >= view_start]
+        if len(shown) > 30:      # many months: vertical "Sep 2022" labels
+            tick_text, angle = [f"{m:%b %Y}" for m in months], -90
+        else:                    # few months: horizontal, year printed under January
+            tick_text = [f"{m:%b}<br><b>{m:%Y}</b>" if (m.month == 1 or m == shown[0]) else f"{m:%b}"
+                         for m in months]
+            angle = 0
+        fig.update_layout(
+            template="plotly_white", barmode="relative", hovermode="x unified",
+            margin=dict(t=58, l=60, r=20, b=40), bargap=0.25,
+            yaxis=dict(title="Amount [€]", tickformat=",.0f", gridcolor="#e8ecf2", zeroline=True,
+                       zerolinecolor="#8793a4", zerolinewidth=1),
+            xaxis=dict(tickmode="array", tickvals=list(months), ticktext=tick_text, tickangle=angle,
+                       range=[view_start - half, months[-1] + half], showgrid=False, tickfont=dict(size=11)),
+            legend=dict(orientation="h", y=-0.2, x=0, yanchor="top", title_text=""),
+            font=dict(family="Segoe UI, system-ui, sans-serif"),
+        )
 
-    return codes, descr, data
+        info = f"{x0:%b %Y} – {x1:%b %Y} · {n} month{'s' if n > 1 else ''}"
+        rows = [html.Tr([html.Td([html.Span(className="swatch",
+                                            style={"background": color_of(k, raw_keys)}),
+                                  labels.get(k, k)]),
+                         html.Td(f"{v:,.0f} €")]) for k, v in means.items()]
+        return fig, info, dbc.Table(html.Tbody(rows), className="avg-table mb-0", borderless=True)
 
-def open_browser():
-    webbrowser.open_new("http://127.0.0.1:8050/")
+    return app
+
 
 def main():
-    
-    codes, descr, data = extract_data()
+    data = load_data()
+    if data is None:
+        input("\nPress Enter to close.")
+        return
+    app = build_app(data)
+    port = free_port(PORT)
+    print(f"\nOpening http://127.0.0.1:{port}/  (close this window to stop)")
+    threading.Timer(1, lambda: webbrowser.open_new(f"http://127.0.0.1:{port}/")).start()
+    app.run(debug=False, port=port)
 
-    # App layout
-    app.layout = [
-        html.H1("Salary data"),
-        html.Hr(),
-        dbc.Row(
-            [
-                dbc.Col([html.H2("Select code to display"),
-                         dcc.Dropdown(
-                            options=[{'label': k, 'value': v} for k, v in zip(descr, codes)],        
-                            value=['6'],
-                            multi=True,
-                            searchable=True,
-                            maxHeight=400,
-                            id='code-selection'),
-                        html.H2("Average"),
-                        dcc.RangeSlider(0, len(data.columns)-1, 1, value=[0, len(data.columns)-1], 
-                                        marks=None,
-                                        tooltip={"placement": "bottom",
-                                                 "always_visible": True}, 
-                                        allowCross=False,
-                                        id='slider-average')
-                        ], style = {'margin-left':'10px', 'margin-top':'7px', 'margin-right':'10px'}),
-                dbc.Col(dcc.Graph(figure={}, id='controls-and-graph'), width = 9, style = {'margin-left':'5px', 'margin-top':'7px', 'margin-right':'5px'})
-        ])
-    ]
-
-    # callback for sdworx code selection
-    @callback(
-        Output(component_id='controls-and-graph', component_property='figure'),
-        Input(component_id='code-selection', component_property='value'),
-        Input(component_id='slider-average', component_property='value'),
-    )
-    def update_graph_code(codes_selected, dates_average):
-
-        data_graph = data.loc[codes_selected].transpose()
-
-        # manipulation to preset index datatype as datetime
-        data_graph['dates'] = pd.to_datetime(data_graph.index)
-        data_graph = data_graph.set_index('dates')
-        data_mean = data_graph.iloc[dates_average[0]:dates_average[1]+1].mean(axis=0)
-        
-        fig = px.bar(data_graph)
-
-        x0_average = data_graph.index[dates_average[0]]
-        x1_average = data_graph.index[dates_average[1]]
-        fig.add_vrect(x0=x0_average, x1=x1_average, 
-                      annotation_text="average", annotation_position="top left",
-                      fillcolor="grey", opacity=0.2, line_width=0)
-        
-        for code in codes_selected:
-            y_value = data_mean[code]
-            text_mean = str(code) + " : " + str("{:.2f}".format(y_value) + "€")
-            fig.add_hline(y=y_value, line_dash="dot", annotation_text=text_mean, annotation_position="top left")            
-    
-        fig.update_layout(yaxis_title="Amount [€]")
-        return fig 
 
 if __name__ == "__main__":
     main()
-    threading.Timer(1, open_browser).start()
-    app.run_server(debug=True, use_reloader=False)
-    
